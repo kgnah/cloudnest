@@ -96,6 +96,4 @@ curl -X POST localhost:8080/deployments \
 
 More detail in [docs/architecture.md](docs/architecture.md#10-known-limitations-and-planned-improvements).
 
-## Author
 
-Vo Huynh Minh Khang · [GitHub](https://github.com/kgnah)
