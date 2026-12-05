@@ -4,16 +4,16 @@ spring:
   datasource:
     url: jdbc:postgresql://localhost:5432/cloudnest
     username: postgres
-    password:
+    password: ${DB_PASSWORD}
 
   jpa:
+    open-in-view: false
     hibernate:
       ddl-auto: update
-      open-in-view: false
     show-sql: false
 
 jwt:
-  secret:
+  secret: ${JWT_SECRET}
 
 
 cloudnest:

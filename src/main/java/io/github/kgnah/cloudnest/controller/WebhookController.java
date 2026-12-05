@@ -19,12 +19,13 @@ public class WebhookController {
 
     private final DeploymentService deploymentService;
     private final GithubWebhookSignatureService signatureService;
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper;
 
-    public WebhookController(DeploymentService deploymentService, GithubWebhookSignatureService signatureService) {
+    public WebhookController(DeploymentService deploymentService, GithubWebhookSignatureService signatureService, ObjectMapper objectMapper) {
 
         this.deploymentService = deploymentService;
         this.signatureService = signatureService;
+        this.objectMapper = objectMapper;
     }
 
     @PostMapping("/github")
@@ -33,7 +34,7 @@ public class WebhookController {
             @RequestHeader(value = "X-Hub-Signature-256", required = false)
             String signature,
             @RequestHeader(value = "X-Github-Event", required = false)
-            String event) throws Exception {
+            String event) {
 
         // 1. verify the webhook signature
         if (!signatureService.isValidSignature(rawpayload, signature)) {
@@ -46,15 +47,33 @@ public class WebhookController {
         }
 
         // 3. parse the json payload
-        GithubWebhookPayload payload = objectMapper.readValue(rawpayload, GithubWebhookPayload.class);
+        GithubWebhookPayload payload;
+
+        try {
+            payload = objectMapper.readValue(rawpayload, GithubWebhookPayload.class);
+        }
+        catch (Exception e) {
+            System.err.println("Failed to parse Github webhook payload: " + e.getMessage());
+
+            return ResponseEntity.badRequest().body("Invalid webhook JSON payload.");
+        }
+
+        // validate branch reference
+        if (payload == null || payload.getRef() == null || payload.getRef().isBlank()) {
+            return ResponseEntity.badRequest().body("Invalid webhook payload: branch reference is missing.");
+        }
 
         // 4. only deploy from main
         if (!"refs/heads/main".equals(payload.getRef())) {
             return ResponseEntity.ok("Ignored push to branch: " + payload.getRef());
         }
 
+        if (payload.getRepository() == null || payload.getRepository().getClone_url() == null || payload.getRepository().getClone_url().isBlank()) {
+            return ResponseEntity.badRequest().body("Invalid webhook payload: repository URL is missing.");
+        }
+
         // remove trailing .git from the webhook url
-        String repositoryUrl = payload.getRepository().getClone_url();
+        String repositoryUrl = payload.getRepository().getClone_url().trim();
 
         if (repositoryUrl.endsWith(".git")) {
             repositoryUrl = repositoryUrl.substring(0, repositoryUrl.length() - 4);
@@ -64,9 +83,18 @@ public class WebhookController {
         List <Deployment> deployments = deploymentService.findAllByRepositoryUrl(
                 repositoryUrl);
 
+        if (deployments.isEmpty()) {
+            System.out.println("No matching deployments found for repository: " + repositoryUrl);
+
+            return ResponseEntity.ok("Webhook received, but no deployments are connected to this repository.");
+        }
+
         System.out.println("Received GitHub webhook!");
         System.out.println("Branch: " + payload.getRef());
         System.out.println("Repository: " + repositoryUrl);
+
+        int successCount = 0;
+        int failureCount = 0;
 
         for (Deployment deployment : deployments) {
 
@@ -74,13 +102,25 @@ public class WebhookController {
             System.out.println("Deployment ID: " + deployment.getId());
 
 
-            // 6. rebuild the Docker image from the latest repository code
-            String newImage = deploymentService.rebuildDeploymentImage(deployment);
+            try {
+                // 6. rebuild the Docker image from the latest repository code
+                String newImage = deploymentService.rebuildDeploymentImage(deployment);
 
-            // 7. replace the old container with a new one
-            deploymentService.redeployContainer(deployment, newImage);
+                // 7. replace the old container with a new one
+                deploymentService.redeployContainer(deployment, newImage);
+
+                successCount++;
+                System.out.println("Successfully redeployed: " + deployment.getName());
+            }
+            catch (Exception e) {
+
+                failureCount++;
+                System.err.println("Failed to redeploy: " + deployment.getName());
+
+                e.printStackTrace();
+            }
         }
 
-        return ResponseEntity.ok("Successfully rebuilt and redeployed: " + deployments.size() + " deployment(s)");
+        return ResponseEntity.ok("Webhook processed. Successful deployments: " + successCount + ", Failed deployments: " + failureCount);
     }
 }

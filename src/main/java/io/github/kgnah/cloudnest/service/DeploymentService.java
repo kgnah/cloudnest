@@ -22,6 +22,7 @@ import java.nio.file.Path;
 import java.util.UUID;
 import java.util.List;
 import java.time.LocalDateTime;
+import java.util.concurrent.ExecutionException;
 import java.util.logging.Logger;
 import java.util.logging.Level;
 
@@ -114,8 +115,13 @@ public class DeploymentService {
 
                 // finally executes whether the code in try succeeds or throws an exception
                 finally {
-                    // remove the temporary cloned repository
-                    repositoryService.deleteRepository(repositoryPath);
+                    try {
+                        // remove the temporary cloned repository
+                        repositoryService.deleteRepository(repositoryPath);
+                    }
+                    catch (Exception cleanupException) {
+                        log.log(Level.WARNING, "Could not clean temporary repository: " + repositoryPath, cleanupException);
+                    }
                 }
             }
             else {
@@ -167,117 +173,83 @@ public class DeploymentService {
         }
         catch (Exception e) {
 
+            // log the deployment failure
+            log.log(Level.SEVERE, "Failed to create deployment: " + deployment.getName() + " (ID: " + deployment.getId() + ")", e);
+
             // mark deployment as failed
             deployment.setStatus(DeploymentStatus.FAILED);
-            deploymentRepository.save(deployment);
+
+
+            try {
+                deploymentRepository.save(deployment);
+            }
+            catch (Exception saveException) {
+                e.addSuppressed(saveException);
+
+                log.log(Level.SEVERE, "Failed to save deployment failure status: " + deployment.getId(), saveException);
+            }
 
             // rethrow the original exception
             throw e;
         }
     }
 
+
+
     // get deployment value
     public List<DeploymentResponse> getDeployments(String userId) {
-        // return the deployment list
+
+        // retrieve deployments directly from PostgreSQL
         return deploymentRepository.findAllByUserId(userId)
                 .stream()
                 .map(deployment -> {
 
-                    // start with the status stored in the database
-                    DeploymentStatus currentStatus = deployment.getStatus();
+                    // build deployment URL
+                    String url = buildDeploymentUrl(deployment.getHostPort());
 
-                // handle container is manually deleted scenario, but the deployment still exist
-                // status -> missing
-                if (deployment.getContainerId() != null) {
-                    try {
-                        // get the actual status from Docker
-                        String dockerStatus = dockerService.getContainerStatus(deployment.getContainerId());
-
-                        // safely map Docker status to our enum
-                        currentStatus = mapDockerStatus(dockerStatus);
-                    }
-                    catch (ResponseStatusException e) {
-                        if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
-                            currentStatus = DeploymentStatus.MISSING;
-                        }
-                        else {
-                            throw e;
-                        }
-                    }
-                }
-
-                // synchronize the database if the status changed
-                if (deployment.getStatus() != currentStatus) {
-                    deployment.setStatus(currentStatus);
-                    deploymentRepository.save(deployment);
-                }
-
-                // url
-                String url = buildDeploymentUrl(deployment.getHostPort());
-
-        return new DeploymentResponse(
-                        deployment.getId(),
-                        deployment.getName(),
-                        deployment.getImage(),
-                        currentStatus.name(),
-                        deployment.getCreatedAt(),
-                        deployment.getContainerId(),
-                        deployment.getHostPort(),
-                        deployment.getContainerPort(),
-                        url,
-                        deployment.getRepositoryUrl());
+                    // return stored deployment information
+                    return new DeploymentResponse(
+                            deployment.getId(),
+                            deployment.getName(),
+                            deployment.getImage(),
+                            deployment.getStatus().name(),
+                            deployment.getCreatedAt(),
+                            deployment.getContainerId(),
+                            deployment.getHostPort(),
+                            deployment.getContainerPort(),
+                            url,
+                            deployment.getRepositoryUrl()
+                    );
                 })
                 .toList();
     }
 
+
     // get deployment by id
     public DeploymentResponse getDeploymentById(String id, String userId) {
+
+        // retrieve deployment from PostgreSQL
         Deployment deployment = deploymentRepository.findByIdAndUserId(id, userId)
                 .orElseThrow(() -> new ResponseStatusException(
                         HttpStatus.NOT_FOUND,
                         "Deployment not found with this id " + id));
 
-        // start with the status stored in the database
-        DeploymentStatus currentStatus = deployment.getStatus();
-
-        if (deployment.getContainerId() != null) {
-            try {
-                // get the actual status from Docker
-                String dockerStatus = dockerService.getContainerStatus(deployment.getContainerId());
-
-                // safely map Docker status to our enum
-                currentStatus = mapDockerStatus(dockerStatus);
-            }
-            catch (ResponseStatusException e) {
-                if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
-                    currentStatus = DeploymentStatus.MISSING;
-                }
-                else {
-                    throw e;
-                }
-            }
-        }
-
-        // synchronize the database if the status changed
-        if (deployment.getStatus() != currentStatus) {
-            deployment.setStatus(currentStatus);
-            deploymentRepository.save(deployment);
-        }
-
-        // url
+        // build deployment URL
         String url = buildDeploymentUrl(deployment.getHostPort());
 
+        // return stored deployment information
         return new DeploymentResponse(
                 deployment.getId(),
                 deployment.getName(),
                 deployment.getImage(),
-                currentStatus.name(),
+                deployment.getStatus().name(),
                 deployment.getCreatedAt(),
                 deployment.getContainerId(),
                 deployment.getHostPort(),
                 deployment.getContainerPort(),
                 url,
-                deployment.getRepositoryUrl());
+                deployment.getRepositoryUrl()
+        );
     }
 
     // delete deployment
@@ -290,13 +262,27 @@ public class DeploymentService {
                         "Deployment not found with this id " + id));
 
         // delete docker container
-        // old deployments didn't have container id
         if (deployment.getContainerId() != null) {
-            dockerService.deleteContainer(deployment.getContainerId());
+            try {
+                dockerService.deleteContainer(deployment.getContainerId());
+            }
+            catch (RuntimeException e) {
+
+                log.log(Level.SEVERE, "Failed to delete Docker container for deployment: " + deployment.getId(), e);
+                throw e;
+            }
         }
 
         // delete database record
-        deploymentRepository.deleteById(id);
+        try {
+            deploymentRepository.deleteById(id);
+        }
+        catch (RuntimeException e) {
+
+            log.log(Level.SEVERE, "Failed to delete deployment record after container cleanup: " + deployment.getId(), e);
+
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Failed to delete deployment record after container cleanup", e);
+        }
     }
 
     // start deployment
@@ -310,18 +296,36 @@ public class DeploymentService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Deployment has no container");
         }
 
-        String status = dockerService.getContainerStatus(deployment.getContainerId());
+        try {
+            String status = dockerService.getContainerStatus(deployment.getContainerId());
 
-        if ("RUNNING".equals(status)) {
-            throw new ResponseStatusException(
-                    HttpStatus.CONFLICT, "Deployment is already running");
+            if ("RUNNING".equals(status)) {
+                throw new ResponseStatusException(
+                        HttpStatus.CONFLICT, "Deployment is already running");
+            }
+
+            dockerService.startContainer(deployment.getContainerId());
+
+            // set status and save it
+            deployment.setStatus(DeploymentStatus.RUNNING);
+            deploymentRepository.save(deployment);
         }
+        catch (ResponseStatusException e) {
 
-        dockerService.startContainer(deployment.getContainerId());
+            if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
 
-        // set status and save it
-        deployment.setStatus(DeploymentStatus.RUNNING);
-        deploymentRepository.save(deployment);
+                // synchronize missing container status
+                deployment.setStatus(DeploymentStatus.MISSING);
+                deploymentRepository.save(deployment);
+
+                log.log(Level.WARNING, "Cannot start deployment because its container is missing: " + deployment.getId(), e);
+            }
+            else if (e.getStatusCode() == HttpStatus.SERVICE_UNAVAILABLE) {
+
+                // preserve the last known status
+                log.log(Level.WARNING, "Docker Engine unavailable. Could not start deployment: " + deployment.getId(), e);
+            }
+        }
     }
 
     // stop deployment
@@ -335,19 +339,32 @@ public class DeploymentService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Deployment has no container");
         }
 
-        String status = dockerService.getContainerStatus(deployment.getContainerId());
+       try {
+           String status = dockerService.getContainerStatus(deployment.getContainerId());
 
-        if (!"RUNNING".equals(status)) {
-            throw new ResponseStatusException(
-              HttpStatus.CONFLICT, "Deployment is not running");
-        }
+           if (!"RUNNING".equals(status)) {
+               throw new ResponseStatusException(
+                       HttpStatus.CONFLICT, "Deployment is not running");
+           }
 
-        // stop the container
-        dockerService.stopContainer(deployment.getContainerId());
+           // stop the container
+           dockerService.stopContainer(deployment.getContainerId());
 
-        // update the status in the database
-        deployment.setStatus(DeploymentStatus.EXITED);
-        deploymentRepository.save(deployment);
+           // update the status in the database
+           deployment.setStatus(DeploymentStatus.EXITED);
+           deploymentRepository.save(deployment);
+       }
+       catch (ResponseStatusException e) {
+
+           if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
+
+               // synchronize missing container status
+               deployment.setStatus(DeploymentStatus.MISSING);
+               deploymentRepository.save(deployment);
+
+               log.log(Level.WARNING, "Docker Engine unavailable. Could not stop deployment: " + deployment.getId(), e);
+           }
+       }
     }
 
     // get deployment logs
@@ -361,7 +378,28 @@ public class DeploymentService {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Deployment has no container");
         }
 
-        return dockerService.getContainerLogs(deployment.getContainerId());
+        try {
+            return dockerService.getContainerLogs(deployment.getContainerId());
+        }
+        catch (ResponseStatusException e) {
+
+            if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
+
+                // synchronize missing container status
+                deployment.setStatus(DeploymentStatus.MISSING);
+                deploymentRepository.save(deployment);
+
+                log.log(Level.WARNING, "Cannot retrieve logs because container is missing: " + deployment.getId(), e);
+            }
+            else if (e.getStatusCode() == HttpStatus.SERVICE_UNAVAILABLE) {
+
+                // preserve the last known database status
+                log.log(Level.WARNING, "Docker Engine unavailable. Could not retrieve logs for deployment: " + deployment.getId(), e);
+            }
+
+            // preserve the original exception
+            throw e;
+        }
     }
 
     // refresh deployment status
@@ -376,15 +414,37 @@ public class DeploymentService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Deployment has no container");
         }
 
-        // get container status
-        String status = dockerService.getContainerStatus(deployment.getContainerId());
+       try {
+           // get container status
+           String status = dockerService.getContainerStatus(deployment.getContainerId());
 
-        // convert Docker status Sting to DeploymentStatus enum
-        DeploymentStatus deploymentStatus = mapDockerStatus(status);
+           // convert Docker status Sting to DeploymentStatus enum
+           DeploymentStatus deploymentStatus = mapDockerStatus(status);
 
-        // set status and save entity
-        deployment.setStatus(deploymentStatus);
-        deploymentRepository.save(deployment);
+           // set status and save entity
+           deployment.setStatus(deploymentStatus);
+           deploymentRepository.save(deployment);
+       }
+       catch (ResponseStatusException e) {
+
+           if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
+
+               // container no longer exists
+               deployment.setStatus(DeploymentStatus.MISSING);
+               deploymentRepository.save(deployment);
+           }
+           else if (e.getStatusCode() == HttpStatus.SERVICE_UNAVAILABLE) {
+
+               // preserve the last known database status
+               log.log(Level.WARNING, "Docker Engine unavailable. Could not refresh deployment:" + deployment.getId(),e);
+
+                // propagate the exception so the API returns HTTP 503
+               throw e;
+           }
+           else {
+               throw e;
+           }
+       }
     }
 
     // base url
@@ -434,8 +494,8 @@ public class DeploymentService {
                 repositoryService.deleteRepository(repositoryPath);
             }
             catch (RuntimeException e) {
-                System.err.println("WARNING: Could not clean temporary repository: " + repositoryPath);
-                e.printStackTrace();
+
+                log.log(Level.WARNING, "Could not clean temporary repository: " + repositoryPath, e);
             }
         }
     }
@@ -448,22 +508,34 @@ public class DeploymentService {
                     "Deployment does not have a container port configured");
         }
 
+        if (deployment.getHostPort() == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Deployment does not have a host port configured");
+        }
+
         // 1. remember the old container information
         String oldImage = deployment.getImage();
         String oldContainerId = deployment.getContainerId();
         Integer oldHostPort = deployment.getHostPort();
-
-        // 2. generate a unique name for the replacement
-        String newContainerName = deployment.getName() + "-" + System.currentTimeMillis();
+        String oldContainerName = deployment.getName();
 
         ContainerCreationResult result = null;
 
         try {
+            // remove the old container first so its host port becomes available
+            if (oldContainerId != null) {
+                dockerService.deleteContainer(oldContainerId);
+            }
+
+            // create the replacement using the same host port
+            String newContainerName = deployment.getName() + "-" + System.currentTimeMillis();
+
             // 3. create and start the replacement container
              result = dockerService.createContainer(
                     newImage,
                     newContainerName,
-                    deployment.getContainerPort());
+                    deployment.getContainerPort(),
+                     oldHostPort);
 
             // 4. verify that the replacement is running
             String newStatus = dockerService.getContainerStatus(result.getContainerId());
@@ -482,12 +554,7 @@ public class DeploymentService {
         }
         catch (Exception e) {
 
-            // restore old deployment information in memory
-            deployment.setImage(oldImage);
-            deployment.setContainerId(oldContainerId);
-            deployment.setHostPort(oldHostPort);
-
-            // remove the replacement if it was created
+            // remove replacement if it was created
             if (result != null) {
                 try {
                     dockerService.deleteContainer(result.getContainerId());
@@ -497,20 +564,68 @@ public class DeploymentService {
                 }
             }
 
-            throw new RuntimeException("Failed to redeploy. Old deployment remains unchange.", e);
-        }
+            ContainerCreationResult rollbackResult = null;
 
-        // remove the old container after successful replacement
-        if (oldContainerId != null && !oldContainerId.equals(result.getContainerId())) {
             try {
-                dockerService.deleteContainer(oldContainerId);
+                if (oldImage != null && oldHostPort != null) {
+
+                    rollbackResult = dockerService.createContainer(
+                            oldImage,
+                            oldContainerName + "-rollback-" + System.currentTimeMillis(),
+                            deployment.getContainerPort(),
+                            oldHostPort);
+
+                    String rollbackStatus = dockerService.getContainerStatus(rollbackResult.getContainerId());
+
+                    if (!"RUNNING".equalsIgnoreCase(rollbackStatus)) {
+                        throw new RuntimeException("Previous deployment could not be restored. Status: " + rollbackStatus);
+                    }
+
+                    // restore old deployment information in memory
+                    deployment.setImage(oldImage);
+                    deployment.setContainerId(rollbackResult.getContainerId());
+                    deployment.setHostPort(rollbackResult.getHostPort());
+                    deployment.setStatus(DeploymentStatus.RUNNING);
+
+                    // save restored deployment information to the database
+                    deploymentRepository.save(deployment);
+                }
+                else {
+                    throw new RuntimeException("Previous deployment information is incomplete.");
+                }
             }
-            catch (Exception e) {
-                // the new deployment is already active
-                // log the error so the old container can be cleaned up later
-                log.log(
-                        Level.WARNING, "Failed to remove old container: " + oldContainerId, e);
+            catch (Exception rollbackException) {
+
+                e.addSuppressed(rollbackException);
+
+                // remove rollback container if restoration or database saving failed
+                if (rollbackResult != null) {
+                    try {
+                        dockerService.deleteContainer(rollbackResult.getContainerId());
+                    }
+                    catch (Exception cleanupException) {
+                        rollbackException.addSuppressed((cleanupException));
+                    }
+                }
+
+                // restore old deployment information in memory
+                deployment.setImage(oldImage);
+                deployment.setContainerId(null);
+                deployment.setHostPort(oldHostPort);
+                deployment.setStatus(DeploymentStatus.FAILED);
+
+                try {
+                    // save deployment
+                    deploymentRepository.save(deployment);
+                }
+                catch (Exception saveException) {
+                    e.addSuppressed(saveException);
+
+                    log.log(Level.SEVERE, "Failed to save deployment failure status after rollback: " + deployment.getId(), saveException);
+                }
             }
+
+            throw new RuntimeException("Failed to redeploy deployment: " + deployment.getName(), e);
         }
     }
 

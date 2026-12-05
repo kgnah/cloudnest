@@ -16,17 +16,18 @@ import org.springframework.stereotype.Service;
 import com.github.dockerjava.api.command.InspectContainerResponse;
 import org.springframework.web.server.ResponseStatusException;
 
-import javax.sound.sampled.Port;
 import java.io.File;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.time.Duration;
 
 @Service
 public class DockerService {
 
     private final DockerClient dockerClient;
+    private final DockerClient healthCheckDockerClient;
 
     // path: DefaultDockerClientConfig -> ApacheDockerHttpClient
     // ->DockerClientImpl -> Docker Engine
@@ -39,56 +40,137 @@ public class DockerService {
 
         ApacheDockerHttpClient httpClient =
                 new ApacheDockerHttpClient.Builder()
-                        .dockerHost(config.getDockerHost()).build();
+                        .dockerHost(config.getDockerHost())
+                        .sslConfig(config.getSSLConfig())
+                        .connectionTimeout(Duration.ofSeconds(3))
+                        .responseTimeout(Duration.ofSeconds(10))
+                        .build();
 
         dockerClient = com.github.dockerjava.core.DockerClientImpl
                 .getInstance(config, httpClient);
+
+        // dedicated Docker client for availability checks
+        ApacheDockerHttpClient healthCheckHttpClient =
+                new ApacheDockerHttpClient.Builder()
+                        .dockerHost(config.getDockerHost())
+                        .sslConfig(config.getSSLConfig())
+                        .connectionTimeout(Duration.ofSeconds(1))
+                        .responseTimeout(Duration.ofSeconds(1))
+                        .build();
+
+        healthCheckDockerClient =
+                com.github.dockerjava.core.DockerClientImpl
+                        .getInstance(config, healthCheckHttpClient);
     }
 
     // create container
-    public ContainerCreationResult createContainer(String image, String name, Integer containerPort) {
-        // host port
+    // create container
+    public ContainerCreationResult createContainer(
+            String image,
+            String name,
+            Integer containerPort) {
+
         int hostPort = findAvailablePort();
 
-        // expose port and port binding
         ExposedPort exposedPort = ExposedPort.tcp(containerPort);
-        PortBinding portBinding = new PortBinding(Ports.Binding.bindPort(hostPort), exposedPort);
 
-        // create container response
-        CreateContainerResponse container = dockerClient
-                .createContainerCmd(image)
-                .withName(name).withExposedPorts(exposedPort)
-                .withHostConfig(HostConfig.newHostConfig()
-                        .withPortBindings(portBinding)).exec();
+        PortBinding portBinding = new PortBinding(
+                Ports.Binding.bindPort(hostPort),
+                exposedPort);
 
-        // start container
-        dockerClient.startContainerCmd(container.getId()).exec();
+        CreateContainerResponse container = null;
 
-        // return container id and host port
-        return new ContainerCreationResult(container.getId(), hostPort);
+        try {
+
+            // create container
+            container = dockerClient
+                    .createContainerCmd(image)
+                    .withName(name)
+                    .withExposedPorts(exposedPort)
+                    .withHostConfig(HostConfig.newHostConfig()
+                            .withPortBindings(portBinding))
+                    .exec();
+
+            // start container
+            dockerClient.startContainerCmd(container.getId()).exec();
+
+            return new ContainerCreationResult(
+                    container.getId(),
+                    hostPort);
+
+        }
+        catch (RuntimeException e) {
+
+            // clean up partially created container
+            if (container != null) {
+                try {
+                    deleteContainer(container.getId());
+                }
+                catch (RuntimeException cleanupException) {
+                    e.addSuppressed(cleanupException);
+                }
+            }
+
+            // preserve original exception
+            throw e;
+        }
     }
 
     // create container using a specific host port
-    public ContainerCreationResult createContainer(String image, String name, Integer containerPort, Integer hostPort) {
+    public ContainerCreationResult createContainer(
+            String image,
+            String name,
+            Integer containerPort,
+            Integer hostPort) {
+
         ExposedPort exposedPort = ExposedPort.tcp(containerPort);
 
-        PortBinding portBinding = new PortBinding(Ports.Binding.bindPort(hostPort), exposedPort);
+        PortBinding portBinding = new PortBinding(
+                Ports.Binding.bindPort(hostPort),
+                exposedPort);
 
-        CreateContainerResponse container = dockerClient.createContainerCmd(image)
-                .withName(name).withExposedPorts().withHostConfig(
-                        HostConfig.newHostConfig().withPortBindings(portBinding)).exec();
+        CreateContainerResponse container = null;
 
-        dockerClient.startContainerCmd(container.getId()).exec();
+        try {
 
-        return new ContainerCreationResult(container.getId(), hostPort);
+            // create container
+            container = dockerClient.createContainerCmd(image)
+                    .withName(name)
+                    .withExposedPorts(exposedPort)
+                    .withHostConfig(
+                            HostConfig.newHostConfig()
+                                    .withPortBindings(portBinding))
+                    .exec();
+
+            // start container
+            dockerClient.startContainerCmd(container.getId()).exec();
+
+            return new ContainerCreationResult(
+                    container.getId(),
+                    hostPort);
+
+        }
+        catch (RuntimeException e) {
+
+            // clean up partially created container
+            if (container != null) {
+                try {
+                    deleteContainer(container.getId());
+                }
+                catch (RuntimeException cleanupException) {
+                    e.addSuppressed(cleanupException);
+                }
+            }
+
+            // preserve original exception
+            throw e;
+        }
     }
 
 
     // delete container
     public void deleteContainer(String containerId) {
-        // inspect the container: if exist + running => stop and remove
-        // exist + stopped => remove only
-        // not exist => already deleted, continue
+
         try {
             InspectContainerResponse response =
                     dockerClient.inspectContainerCmd(containerId).exec();
@@ -104,7 +186,11 @@ public class DockerService {
         catch (NotFoundException e) {
             // the container is already gone, so deletion can continue
         }
+        catch (DockerClientException e) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Unable to communicate with Docker Engine while deleting container", e);
+        }
     }
+
 
     // get container status
     public String getContainerStatus(String containerId) {
@@ -116,10 +202,19 @@ public class DockerService {
             return response.getState().getStatus().toUpperCase();
         }
         catch (NotFoundException e) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "No such container is found", e);
+            throw new ResponseStatusException(
+                    HttpStatus.NOT_FOUND,
+                    "Container not found: " + containerId,
+                    e);
+        }
+        catch (RuntimeException e) {
+            throw new ResponseStatusException(
+                    HttpStatus.SERVICE_UNAVAILABLE,
+                    "Unable to communicate with Docker Engine",
+                    e);
         }
     }
-
+    
     // start container
     public void startContainer(String containerId) {
         try {
@@ -134,6 +229,9 @@ public class DockerService {
         catch (NotFoundException e) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND,
                     "No such container found", e);
+        }
+        catch (DockerClientException e) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Unable to communicate with Docker Engine while starting container", e);
         }
     }
 
@@ -151,6 +249,9 @@ public class DockerService {
         catch (NotFoundException e) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND,
                     "No such container found", e);
+        }
+        catch (DockerClientException e) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Unable to communicate with Docker Engine while stopping container", e);
         }
     }
 
@@ -170,13 +271,19 @@ public class DockerService {
                         public void onNext(Frame frame) {
                             // get text from frame
                             // append to logs
-                            logs.append(new String (frame.getPayload(), StandardCharsets.UTF_8));
+                            logs.append(new String(frame.getPayload(), StandardCharsets.UTF_8));
                         }
-                    }).awaitCompletion(); // blocks until all log frames are processed
+                    }).awaitCompletion();
+        }
+        catch (NotFoundException e) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "No such container found", e);
+        }
+        catch (DockerClientException e) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Unable to communicate with Docker Engine while retrieving container logs", e);
         }
         catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new RuntimeException("Interrupted while waiting for Docker logs", e);
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Interrupted while retrieving container logs", e);
         }
 
         return logs.toString();
@@ -306,6 +413,17 @@ public class DockerService {
             catch (IOException e) {
                 port++;
             }
+        }
+    }
+
+    // check whether Docker Engine is available
+    public boolean isDockerAvailable() {
+        try {
+            healthCheckDockerClient.pingCmd().exec();
+            return true;
+        }
+        catch (RuntimeException e) {
+            return false;
         }
     }
 }
